@@ -12,29 +12,77 @@ import urllib.parse
 import urllib.request
 
 NODES = {
-    "de": ("de.gamelife.shop", "2.27.75.91"),
+    "de": ("de.gamelife.shop", "201.58.134.90"),
     "pl": ("pl.gamelife.shop", "191.217.211.240"),
-    "nl": ("nl1.gamelife.shop", "153.52.155.69"),
+    "nl": ("nl.gamelife.shop", "88.214.54.105"),
+    "kz": ("kz.gamelife.shop", "5.180.27.111"),
 }
-SUBSCRIPTION_HOSTS = {"gamelife.shop", "de.gamelife.shop", "pl.gamelife.shop", "nl1.gamelife.shop", "nl.gamelife.shop"}
+SUBSCRIPTION_HOSTS = {"gamelife.shop", "de.gamelife.shop", "pl.gamelife.shop", "nl1.gamelife.shop", "nl.gamelife.shop", "kz.gamelife.shop"}
 IP_CHECK_URLS = ("https://api.ipify.org/", "https://icanhazip.com/")
 
 
-def validate_profiles(raw):
-    data = json.loads(raw)
-    if not isinstance(data, dict) or set(data) != set(NODES):
-        raise ValueError("expected three monitoring profiles")
-    for name, (hostname, _) in NODES.items():
-        out = data[name]
-        if not isinstance(out, dict) or out.get("protocol") != "vless":
-            raise ValueError("invalid profile")
-        targets = out.get("settings", {}).get("vnext", [])
-        stream = out.get("streamSettings", {})
-        if (len(targets) != 1 or targets[0].get("address") != hostname
-                or stream.get("network") not in ("ws", "websocket")
-                or stream.get("security") != "tls"):
-            raise ValueError("unexpected profile endpoint")
-    return data
+def valid_outbound(out, hostname):
+    """Only use the expected direct VLESS/WS/TLS endpoint from a subscription."""
+    if not isinstance(out, dict) or out.get("protocol") != "vless" or out.get("proxySettings"):
+        return False
+    targets = out.get("settings", {}).get("vnext", [])
+    stream = out.get("streamSettings", {})
+    tls = stream.get("tlsSettings", {})
+    ws = stream.get("wsSettings", {})
+    headers = ws.get("headers", {})
+    if not isinstance(headers, dict):
+        return False
+    hosts = [value for key, value in headers.items() if key.lower() == "host"]
+    if ws.get("host"):
+        hosts.append(ws["host"])
+    return (len(targets) == 1 and targets[0].get("address") == hostname
+            and targets[0].get("port") == 443 and bool(targets[0].get("users"))
+            and stream.get("network") in ("ws", "websocket") and stream.get("security") == "tls"
+            and tls.get("serverName") == hostname and not tls.get("allowInsecure", False)
+            and not stream.get("sockopt", {}).get("dialerProxy")
+            and all(host == hostname for host in hosts))
+
+
+def subscription_profiles(data):
+    """Extract unique current node profiles without exposing subscription data."""
+    configs = data if isinstance(data, list) else [data]
+    if not configs or not all(isinstance(config, dict) for config in configs):
+        raise ValueError("invalid subscription content")
+    candidates = {name: [] for name in NODES}
+    for config in configs:
+        outbounds = config.get("outbounds", [])
+        if not isinstance(outbounds, list):
+            raise ValueError("invalid subscription outbounds")
+        for outbound in outbounds:
+            for name, (hostname, _) in NODES.items():
+                try:
+                    if valid_outbound(outbound, hostname):
+                        # Duplicate configurations with different labels are equivalent.
+                        comparable = dict(outbound)
+                        comparable.pop("tag", None)
+                        if not any(existing[0] == comparable for existing in candidates[name]):
+                            candidates[name].append((comparable, outbound))
+                except (AttributeError, TypeError):
+                    continue
+    return {name: items[0][1] for name, items in candidates.items() if len(items) == 1}
+
+
+def fallback_profiles(raw):
+    """Keep independent checks when the subscription is temporarily unavailable."""
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        result = {}
+        for name, (hostname, _) in NODES.items():
+            try:
+                if valid_outbound(data.get(name), hostname):
+                    result[name] = data[name]
+            except (AttributeError, TypeError):
+                continue
+        return result
+    except (ValueError, TypeError):
+        return {}
 
 
 def validate_subscription_url(url):
@@ -51,24 +99,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def subscription_ok(url):
+def fetch_subscription_profiles(url):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     req = urllib.request.Request(validate_subscription_url(url), headers={"User-Agent": "Xray"})
-    try:
-        with opener.open(req, timeout=15) as response:
-            if response.status != 200:
-                return False
-            data = json.loads(response.read(1024 * 1024 + 1))
-        configs = data if isinstance(data, list) else [data]
-        hosts = set()
-        for config in configs:
-            for out in config.get("outbounds", []):
-                if out.get("protocol") == "vless":
-                    for target in out.get("settings", {}).get("vnext", []):
-                        hosts.add(target.get("address"))
-        return {item[0] for item in NODES.values()} <= hosts
-    except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError):
-        return False
+    with opener.open(req, timeout=15) as response:
+        if response.status != 200:
+            raise ValueError("subscription unavailable")
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("subscription too large")
+    return subscription_profiles(json.loads(raw))
 
 
 def probe_one(xray, outbound, expected):
@@ -122,35 +162,43 @@ def retry(func, attempts=3):
 
 
 def main():
-    statuses = {"de": "unknown", "pl": "unknown", "nl": "unknown", "subscription": "unknown"}
+    statuses = dict.fromkeys((*NODES, "subscription"), "unknown")
 
     def save_result():
         path = os.environ.get("MONITOR_RESULT_FILE")
         if path:
             Path(path).write_text(json.dumps(statuses, sort_keys=True), encoding="utf-8")
 
-    try:
-        profiles = validate_profiles(os.environ.pop("MONITOR_PROFILE_JSON"))
-    except (KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
-        print("MONITOR_CONFIGURATION_ERROR", flush=True)
-        save_result()
-        return 1
+    fallback = fallback_profiles(os.environ.pop("MONITOR_PROFILE_JSON", ""))
     try:
         url = validate_subscription_url(os.environ.pop("MONITOR_SUBSCRIPTION_URL"))
     except (KeyError, ValueError, TypeError):
         url = None
-    ok = True
+    profiles = {}
+    if url:
+        for attempt in range(3):
+            try:
+                profiles = fetch_subscription_profiles(url)
+                break
+            except (OSError, ValueError, TypeError, AttributeError, urllib.error.URLError):
+                if attempt < 2:
+                    time.sleep(3)
+    subscription_complete = set(profiles) == set(NODES)
+    statuses["subscription"] = "ok" if subscription_complete else ("failed" if url else "configuration_error")
+    ok = subscription_complete
     for name, (_, expected) in NODES.items():
         started = time.monotonic()
-        result = retry(lambda: probe_one(os.environ.get("XRAY_BIN", "xray"), profiles[name], expected))
-        statuses[name] = "ok" if result else "failed"
-        print(f"NODE_{name.upper()}={'OK' if result else 'FAILED'} check_seconds={time.monotonic() - started:.1f}", flush=True)
-        ok &= result
-    result = retry(lambda: subscription_ok(url)) if url else False
-    statuses["subscription"] = "ok" if result else ("failed" if url else "configuration_error")
-    print(f"SUBSCRIPTION={'OK' if result else ('FAILED' if url else 'CONFIGURATION_ERROR')}", flush=True)
+        profile = profiles.get(name) or fallback.get(name)
+        if profile is None:
+            statuses[name] = "configuration_error"
+        else:
+            result = retry(lambda: probe_one(os.environ.get("XRAY_BIN", "xray"), profile, expected))
+            statuses[name] = "ok" if result else "failed"
+        print(f"NODE_{name.upper()}={statuses[name].upper()} check_seconds={time.monotonic() - started:.1f}", flush=True)
+        ok &= statuses[name] == "ok"
+    print(f"SUBSCRIPTION={statuses['subscription'].upper()}", flush=True)
     save_result()
-    return 0 if ok and result else 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

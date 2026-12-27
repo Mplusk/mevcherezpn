@@ -8,16 +8,18 @@ import sys
 from email.message import EmailMessage
 from email.utils import parseaddr
 
-KEYS = {"de", "pl", "nl", "subscription"}
+KEYS = {"de", "pl", "nl", "kz", "subscription"}
+LEGACY_KEYS = {"de", "pl", "nl", "subscription"}
 VALUES = {"ok", "failed", "unknown", "configuration_error"}
-LABELS = {"de": "Германия", "pl": "Польша", "nl": "Нидерланды", "subscription": "Подписка"}
+LABELS = {"de": "Германия", "pl": "Польша", "nl": "Нидерланды", "kz": "Казахстан", "subscription": "Подписка"}
 WORDS = {"ok": "работает", "failed": "ошибка проверки", "unknown": "проверка не выполнена", "configuration_error": "ошибка настройки проверки"}
 
 
-def read_state(path):
+def read_state(path, *, allow_legacy=False):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data, dict) and set(data) == KEYS and all(value in VALUES for value in data.values()):
+        if (isinstance(data, dict) and (set(data) == KEYS or (allow_legacy and set(data) == LEGACY_KEYS))
+                and all(value in VALUES for value in data.values())):
             return data
     except (OSError, ValueError, TypeError):
         pass
@@ -33,7 +35,7 @@ def send_email(sender, password, recipient, state, test, *, source="github"):
     msg["From"], msg["To"] = sender, recipient
     msg["Subject"] = "Проверка VPN: тестовое сообщение" if test else "Проверка VPN: изменение состояния"
     lines = ["Тестовое уведомление мониторинга VPN." if test else "Состояние проверок VPN изменилось.", ""]
-    lines += [f"{LABELS[key]}: {WORDS[state[key]]}" for key in ("de", "pl", "nl", "subscription")]
+    lines += [f"{LABELS[key]}: {WORDS[state[key]]}" for key in ("de", "pl", "nl", "kz", "subscription")]
     sources = {"github": "GitHub Actions", "control": "основной VPS", "nl": "VPS Нидерланды"}
     if source not in sources:
         raise ValueError("invalid monitoring source")
@@ -48,7 +50,7 @@ def main():
     result_path = os.environ.get("MONITOR_RESULT_FILE", "")
     state_path = os.environ.get("MONITOR_STATE_FILE", "")
     current = read_state(result_path) or dict.fromkeys(KEYS, "unknown")
-    previous = read_state(state_path)
+    previous = read_state(state_path, allow_legacy=True)
     test = os.environ.get("MONITOR_TEST_EMAIL", "false").lower() == "true"
     source = os.environ.get("MONITOR_SOURCE", "github")
     sender = os.environ.pop("MONITOR_SMTP_USERNAME", "")
@@ -57,7 +59,11 @@ def main():
     if not sender or not password or not recipient or not state_path:
         print("ALERT_CONFIGURATION_ERROR", flush=True)
         return 1
-    should_send = test or (previous is None and any(value != "ok" for value in current.values())) or (previous is not None and previous != current)
+    if previous is not None and set(previous) == LEGACY_KEYS:
+        changed = any(previous[key] != current[key] for key in LEGACY_KEYS) or current["kz"] != "ok"
+    else:
+        changed = previous != current
+    should_send = test or (previous is None and any(value != "ok" for value in current.values())) or (previous is not None and changed)
     if should_send:
         try:
             send_email(sender, password, recipient, current, test, source=source)
