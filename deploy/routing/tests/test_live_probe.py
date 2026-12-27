@@ -41,7 +41,7 @@ class LiveProbeTests(unittest.TestCase):
         with patch.object(live_probe, "curl", return_value=200), patch.object(
                 live_probe, "probe", return_value={"exit": "ok", "blocked_site": "reachable", "ru_site": "connection_failed"}):
             result = live_probe.run(profiles)
-        self.assertEqual(set(result["nodes"]), {"de", "nl", "pl"})
+        self.assertEqual(set(result["nodes"]), {"de", "nl", "pl", "kz"})
         self.assertNotIn("secret-example", json.dumps(result))
 
     @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires root-owned Linux fixture")
