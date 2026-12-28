@@ -1,8 +1,7 @@
-"""Expose individual VPN nodes and an automatic latency-based group in Hiddify.
+"""Expose one connection per country and use Hiddify's native automatic selection.
 
-Hiddify rebuilds profiles and ignores the panel's selector and URL-test group.
-Its core keeps balancers, so Auto provides a latency-based option while each
-country remains selectable. The old alias preserves saved selections.
+For multiple visible nodes the client creates lowest and balance itself.
+Custom balancers would appear alongside them and enter their candidate pools.
 """
 
 from __future__ import annotations
@@ -13,8 +12,6 @@ import re
 import uuid
 
 
-AUTO_TAG = "Auto"
-AUTO_ALIAS_TAG = "Auto (backup)"
 _AGENT = re.compile(r"^HiddifyNext/(\d+)\.(\d+)(?:\.(\d+))?(?:\b|$)", re.IGNORECASE)
 _PASSTHROUGH = (("direct", "direct"), ("block", "block"), ("dns", "dns-out"))
 
@@ -94,14 +91,9 @@ def curated_profile(profile):
             # Older Hiddify releases reject even the explicit no-encryption value.
             item.pop("encryption", None)
             proxies.append(item)
-    members = [proxy["tag"] for proxy in proxies]
-    auto = {"type": "balancer", "tag": AUTO_TAG, "strategy": "lowest-delay", "outbounds": members,
-            "tolerance": 20, "delay_acceptable_ratio": 2, "interrupt_exist_connections": True}
-    alias = {"type": "balancer", "tag": AUTO_ALIAS_TAG, "strategy": "lowest-delay", "outbounds": [AUTO_TAG],
-             "tolerance": 20, "delay_acceptable_ratio": 2, "interrupt_exist_connections": True}
     passthrough = [{"type": kind, "tag": tag} for kind, tag in _PASSTHROUGH
                    if any(o.get("type") == kind and o.get("tag") == tag for o in outbounds)]
-    result = {"outbounds": [auto, alias, *proxies, *passthrough]}
+    result = {"outbounds": [*proxies, *passthrough]}
     if "endpoints" in profile:
         result["endpoints"] = []
     return result

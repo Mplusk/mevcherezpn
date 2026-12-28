@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from auto_profile import AUTO_ALIAS_TAG, AUTO_TAG, COUNTRIES, automatic_profile, supported_client
+from auto_profile import COUNTRIES, automatic_profile, supported_client
 from install_auto_profile import HEADERS_NEW, HEADERS_OLD, NEW, OLD, transform_source
 
 
@@ -37,20 +37,15 @@ class AutomaticProfileTests(unittest.TestCase):
                       "sing-box/1.13", "Dart/3", "Mozilla/5.0"):
             self.assertFalse(supported_client(agent), agent)
 
-    def test_auto_group_exposes_manual_nodes_and_preserves_credentials(self):
+    def test_native_selection_receives_manual_nodes_and_preserves_credentials(self):
         original = fixture()
         result = json.loads(automatic_profile(json.dumps(original), AGENT))
-        auto, alias, *other = result["outbounds"]
-        self.assertEqual((auto["type"], auto["tag"], auto["strategy"]),
-                         ("balancer", AUTO_TAG, "lowest-delay"))
-        self.assertEqual((alias["type"], alias["tag"], alias["outbounds"]),
-                         ("balancer", AUTO_ALIAS_TAG, [AUTO_TAG]))
-        proxies = [out for out in other if out["type"] == "vless"]
-        self.assertEqual(auto["outbounds"], [out["tag"] for out in proxies])
+        self.assertEqual([o["type"] for o in result["outbounds"]],
+                         ["vless", "vless", "vless", "direct", "block", "dns"])
+        proxies = [out for out in result["outbounds"] if out["type"] == "vless"]
         self.assertEqual(len(proxies), 3)
         self.assertEqual([out["tag"] for out in proxies], ["NL", "DE", "PL"])
         self.assertTrue(all("§hide§" not in out["tag"] for out in proxies))
-        self.assertTrue(all("direct" != tag for tag in auto["outbounds"]))
         for before, after in zip(original["outbounds"][2:5], proxies):
             self.assertEqual({k: v for k, v in after.items() if k != "tag"},
                              {k: v for k, v in before.items() if k != "tag"})
@@ -65,12 +60,22 @@ class AutomaticProfileTests(unittest.TestCase):
         self.assertEqual(len(proxies), 3)
         self.assertTrue(all("encryption" not in out for out in proxies))
 
-    def test_single_working_node_still_has_automatic_group(self):
+    def test_no_groups_or_aliases_survive_reimport(self):
+        data = fixture()
+        data["outbounds"][:2] = [
+            {"type": "balancer", "tag": "Auto", "outbounds": ["NL", "DE", "PL"]},
+            {"type": "balancer", "tag": "Auto (backup)", "outbounds": ["Auto"]},
+        ]
+        for agent in (AGENT, "HiddifyNext/4.1.1 (macos)"):
+            result = json.loads(automatic_profile(json.dumps(data), agent))
+            self.assertEqual(result["outbounds"], fixture()["outbounds"][2:])
+
+    def test_single_working_node_has_no_redundant_group(self):
         data = fixture()
         data["outbounds"][1]["outbounds"] = ["NL"]
         data["outbounds"] = [x for x in data["outbounds"] if x.get("tag") not in ("DE", "PL")]
-        auto = json.loads(automatic_profile(json.dumps(data), AGENT))["outbounds"][0]
-        self.assertEqual(len(auto["outbounds"]), 1)
+        result = json.loads(automatic_profile(json.dumps(data), AGENT))
+        self.assertEqual([o["tag"] for o in result["outbounds"]], ["NL", "direct", "block", "dns-out"])
 
     def test_other_app_and_inactive_account_are_unchanged(self):
         source = json.dumps(fixture())
@@ -84,8 +89,7 @@ class AutomaticProfileTests(unittest.TestCase):
         data["outbounds"][2]["detour"] = "direct"
         data["outbounds"][3]["tls"]["insecure"] = True
         result = json.loads(automatic_profile(json.dumps(data), AGENT))
-        self.assertEqual(result["outbounds"][0]["outbounds"], ["PL"])
-        self.assertNotIn("direct", result["outbounds"][0]["outbounds"])
+        self.assertEqual([o["tag"] for o in result["outbounds"] if o["type"] == "vless"], ["PL"])
 
     def test_output_is_deterministic_and_idempotent(self):
         data = json.dumps(fixture(), ensure_ascii=False)
@@ -113,8 +117,7 @@ class CountryDeduplicationTests(unittest.TestCase):
             self.assertEqual(len(chosen), 5)
             self.assertEqual([o["tag"] for o in chosen], list(COUNTRIES.values()))
             self.assertEqual(result["endpoints"], [])
-            self.assertEqual(result["outbounds"][0]["outbounds"], list(COUNTRIES.values()))
-            self.assertNotIn("direct", result["outbounds"][0]["outbounds"])
+            self.assertEqual([o["type"] for o in result["outbounds"]], ["vless"] * 5 + ["direct"])
             self.assertTrue(all("encryption" not in o for o in chosen))
             self.assertNotIn("sslip.io", json.dumps(result))
 
@@ -129,7 +132,7 @@ class CountryDeduplicationTests(unittest.TestCase):
         node = self.candidate("us.gamelife.shop"); node["transport"]["type"] = "tcp"; variants.append(node)
         node = self.candidate("us.gamelife.shop"); node["uuid"] = "wrong"; variants.append(node)
         result = json.loads(automatic_profile(json.dumps({"outbounds": [valid, *variants]}), AGENT))
-        self.assertEqual(result["outbounds"][0]["outbounds"], [COUNTRIES["de.gamelife.shop"]])
+        self.assertEqual([o["tag"] for o in result["outbounds"]], [COUNTRIES["de.gamelife.shop"]])
         self.assertEqual(sum(o["type"] == "vless" for o in result["outbounds"]), 1)
 
     def test_regular_ws_wins_even_if_hc_is_first_and_unlisted_nodes_stay_hidden(self):
@@ -142,8 +145,8 @@ class CountryDeduplicationTests(unittest.TestCase):
         for pair in ([other, plain], [plain, other]):
             raw = {"outbounds": [group, *pair, self.candidate("de.gamelife.shop")]}
             result = json.loads(automatic_profile(json.dumps(raw), AGENT))
-            self.assertEqual(result["outbounds"][0]["outbounds"], [COUNTRIES["us.gamelife.shop"]])
-            self.assertEqual(result["outbounds"][2]["transport"]["path"], "/ws")
+            self.assertEqual([o["tag"] for o in result["outbounds"]], [COUNTRIES["us.gamelife.shop"]])
+            self.assertEqual(result["outbounds"][0]["transport"]["path"], "/ws")
 
     def test_empty_or_untrusted_set_is_blocked_without_wireguard(self):
         bad = self.candidate("us.gamelife.shop")
