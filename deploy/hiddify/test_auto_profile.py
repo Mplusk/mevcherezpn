@@ -132,6 +132,19 @@ class CountryDeduplicationTests(unittest.TestCase):
         self.assertEqual(result["outbounds"][0]["outbounds"], [COUNTRIES["de.gamelife.shop"]])
         self.assertEqual(sum(o["type"] == "vless" for o in result["outbounds"]), 1)
 
+    def test_regular_ws_wins_even_if_hc_is_first_and_unlisted_nodes_stay_hidden(self):
+        plain = self.candidate("us.gamelife.shop")
+        other = self.candidate("us.gamelife.shop")
+        other.pop("encryption")
+        other["transport"]["path"] = "/alternative"
+        other["tag"] = "hc"
+        group = {"type": "urltest", "tag": "Auto", "outbounds": [plain["tag"], "hc"]}
+        for pair in ([other, plain], [plain, other]):
+            raw = {"outbounds": [group, *pair, self.candidate("de.gamelife.shop")]}
+            result = json.loads(automatic_profile(json.dumps(raw), AGENT))
+            self.assertEqual(result["outbounds"][0]["outbounds"], [COUNTRIES["us.gamelife.shop"]])
+            self.assertEqual(result["outbounds"][2]["transport"]["path"], "/ws")
+
     def test_empty_or_untrusted_set_is_blocked_without_wireguard(self):
         bad = self.candidate("us.gamelife.shop")
         bad["tls"]["insecure"] = True

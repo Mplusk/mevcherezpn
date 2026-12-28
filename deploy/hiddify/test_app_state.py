@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.request import ProxyHandler, Request, build_opener
 
 from auto_profile import automatic_profile
-from test_auto_profile import AGENT, fixture
+from test_auto_profile import AGENT, COUNTRY_FIXTURE, fixture
 from test_core_compatibility import MockNode, Trap, core_environment, free_ports, wait_for
 
 
@@ -30,6 +31,7 @@ def string_field(number, value):
 
 
 class AppStateTests(unittest.TestCase):
+    @patch.dict("auto_profile.COUNTRIES", COUNTRY_FIXTURE, clear=True)
     def test_profile_update_keeps_hiddify_connected(self):
         core = os.environ.get("HIDDIFY_CORE_V5")
         if not core or importlib.util.find_spec("grpc") is None:
@@ -120,7 +122,13 @@ class AppStateTests(unittest.TestCase):
                     self.assertTrue(wait_for(lambda: (status().get("core") or {}).get("coreState") == "STARTED"),
                                     "the original client profile did not connect")
                     call("SelectOutbound", string_field(1, "select") + string_field(2, "Auto (backup)"))
-                    updated = mock_proxies(json.loads(automatic_profile(json.dumps(fixture()), AGENT)))
+                    incoming = fixture()
+                    incoming["endpoints"] = [{"type": "wireguard", "tag": "bootstrap"}]
+                    incoming["outbounds"].append({**incoming["outbounds"][2], "tag": "duplicate"})
+                    filtered = json.loads(automatic_profile(json.dumps(incoming), AGENT))
+                    self.assertFalse(filtered["endpoints"])
+                    self.assertEqual(sum(o["type"] == "vless" for o in filtered["outbounds"]), 3)
+                    updated = mock_proxies(filtered)
                     call("HotReload", string_field(2, parse(updated)))
 
                     def updated_select():
