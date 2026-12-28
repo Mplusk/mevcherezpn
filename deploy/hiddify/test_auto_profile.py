@@ -1,7 +1,8 @@
 import json
 import unittest
+from unittest.mock import patch
 
-from auto_profile import AUTO_ALIAS_TAG, AUTO_TAG, automatic_profile, supported_client
+from auto_profile import AUTO_ALIAS_TAG, AUTO_TAG, COUNTRIES, automatic_profile, supported_client
 from install_auto_profile import HEADERS_NEW, HEADERS_OLD, NEW, OLD, transform_source
 
 
@@ -15,7 +16,8 @@ def fixture():
         {"type": "urltest", "tag": "Auto", "outbounds": ["NL", "DE", "PL"]},
         *[{"type": "vless", "tag": name, "server": name.lower() + ".example",
            "server_port": 443, "uuid": "00000000-0000-4000-8000-000000000001",
-           "tls": {"enabled": True, "server_name": name.lower() + ".example"}}
+           "tls": {"enabled": True, "server_name": name.lower() + ".example"},
+           "transport": {"type": "ws", "path": "/ws", "headers": {"Host": name.lower() + ".example"}}}
           for name in ("NL", "DE", "PL")],
         {"type": "direct", "tag": "direct"},
         {"type": "block", "tag": "block"},
@@ -23,6 +25,10 @@ def fixture():
     ]}
 
 
+COUNTRY_FIXTURE = {"nl.example": "NL", "de.example": "DE", "pl.example": "PL"}
+
+
+@patch.dict("auto_profile.COUNTRIES", COUNTRY_FIXTURE, clear=True)
 class AutomaticProfileTests(unittest.TestCase):
     def test_supported_clients_only(self):
         for agent in ("HiddifyNext/4.1.1 (windows)", AGENT, "hiddifynext/5.9.15"):
@@ -73,28 +79,75 @@ class AutomaticProfileTests(unittest.TestCase):
         self.assertEqual(automatic_profile(inactive, AGENT), inactive)
         self.assertEqual(automatic_profile("not json", AGENT), "not json")
 
-    def test_unsafe_or_unexpected_profiles_are_unchanged(self):
-        cases = []
-        bad = fixture(); bad["outbounds"][1]["outbounds"].append("direct"); cases.append(bad)
-        bad = fixture(); bad["outbounds"][1]["outbounds"].append("missing"); cases.append(bad)
-        bad = fixture(); bad["outbounds"][1]["outbounds"].append("NL"); cases.append(bad)
-        bad = fixture(); bad["outbounds"][2]["detour"] = "direct"; cases.append(bad)
-        bad = fixture(); bad["outbounds"][2]["encryption"] = "some-new-mode"; cases.append(bad)
-        bad = fixture(); bad["outbounds"][2]["tag"] = "NL §hide§"; bad["outbounds"][1]["outbounds"][0] = "NL §hide§"; cases.append(bad)
-        bad = fixture(); bad["outbounds"].append({"type": "direct", "tag": "untrusted"}); cases.append(bad)
-        bad = fixture(); bad["outbounds"][3]["tag"] = "NL"; cases.append(bad)
-        bad = fixture(); bad["route"] = {"final": "Select"}; cases.append(bad)
-        bad = fixture(); bad["endpoints"] = [{"type": "wireguard"}]; cases.append(bad)
-        for bad in cases:
-            with self.subTest(case=bad):
-                source = json.dumps(bad)
-                self.assertEqual(automatic_profile(source, AGENT), source)
+    def test_rejected_nodes_are_not_placed_in_auto_group(self):
+        data = fixture()
+        data["outbounds"][2]["detour"] = "direct"
+        data["outbounds"][3]["tls"]["insecure"] = True
+        result = json.loads(automatic_profile(json.dumps(data), AGENT))
+        self.assertEqual(result["outbounds"][0]["outbounds"], ["PL"])
+        self.assertNotIn("direct", result["outbounds"][0]["outbounds"])
 
     def test_output_is_deterministic_and_idempotent(self):
         data = json.dumps(fixture(), ensure_ascii=False)
         result = automatic_profile(data, AGENT)
         self.assertEqual(automatic_profile(data, AGENT), result)
         self.assertEqual(automatic_profile(result, AGENT), result)
+
+
+class CountryDeduplicationTests(unittest.TestCase):
+    def candidate(self, host):
+        return {"type": "vless", "tag": "old " + host, "server": host, "server_port": 443,
+                "uuid": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+                "tls": {"enabled": True, "server_name": host},
+                "transport": {"type": "ws", "path": "/ws", "headers": {"Host": host}}}
+
+    def test_only_one_vless_ws_tls_per_owned_country_and_no_endpoints(self):
+        nodes = [self.candidate(host) for host in COUNTRIES]
+        duplicate = self.candidate("us.gamelife.shop"); duplicate["transport"]["path"] = "/second"
+        profile = {"outbounds": [{"type": "selector", "tag": "Select"}, {"type": "vmess", "tag": "noise"},
+                                 *nodes, duplicate, {"type": "direct", "tag": "direct"}],
+                   "endpoints": [{"type": "wireguard", "tag": "bad", "server": "31.77.41.151.sslip.io"}]}
+        for agent in ("HiddifyNext/4.1.1 (macos)", "HiddifyNext/5.9.15 (android)"):
+            result = json.loads(automatic_profile(json.dumps(profile), agent))
+            chosen = [o for o in result["outbounds"] if o["type"] == "vless"]
+            self.assertEqual(len(chosen), 5)
+            self.assertEqual([o["tag"] for o in chosen], list(COUNTRIES.values()))
+            self.assertEqual(result["endpoints"], [])
+            self.assertEqual(result["outbounds"][0]["outbounds"], list(COUNTRIES.values()))
+            self.assertNotIn("direct", result["outbounds"][0]["outbounds"])
+            self.assertTrue(all("encryption" not in o for o in chosen))
+            self.assertNotIn("sslip.io", json.dumps(result))
+
+    def test_rejects_insecure_untrusted_or_bad_transport_candidates(self):
+        valid = self.candidate("de.gamelife.shop")
+        variants = []
+        node = self.candidate("us.gamelife.shop"); node["tls"]["insecure"] = True; variants.append(node)
+        node = self.candidate("pl.gamelife.shop"); node["tls"]["server_name"] = "evil.example"; variants.append(node)
+        node = self.candidate("nl.gamelife.shop"); node["transport"]["headers"]["Host"] = "evil.example"; variants.append(node)
+        node = self.candidate("kz.gamelife.shop"); node["detour"] = "direct"; variants.append(node)
+        node = self.candidate("us.gamelife.shop"); node["server_port"] = 80; variants.append(node)
+        node = self.candidate("us.gamelife.shop"); node["transport"]["type"] = "tcp"; variants.append(node)
+        node = self.candidate("us.gamelife.shop"); node["uuid"] = "wrong"; variants.append(node)
+        result = json.loads(automatic_profile(json.dumps({"outbounds": [valid, *variants]}), AGENT))
+        self.assertEqual(result["outbounds"][0]["outbounds"], [COUNTRIES["de.gamelife.shop"]])
+        self.assertEqual(sum(o["type"] == "vless" for o in result["outbounds"]), 1)
+
+    def test_empty_or_untrusted_set_is_blocked_without_wireguard(self):
+        bad = self.candidate("us.gamelife.shop")
+        bad["tls"]["insecure"] = True
+        raw = json.dumps({"outbounds": [bad], "endpoints": [{"type": "wireguard", "tag": "bad"}]})
+        result = json.loads(automatic_profile(raw, AGENT))
+        self.assertEqual(result, {"outbounds": [{"type": "block", "tag": "block"}], "endpoints": []})
+
+    def test_malformed_and_unknown_profile_does_not_restore_unfiltered_endpoints(self):
+        for profile in ({"outbounds": "invalid", "endpoints": [{"type": "wireguard"}]},
+                        {"outbounds": [], "endpoints": [{"type": "wireguard"}], "route": {"final": "direct"}}):
+            result = json.loads(automatic_profile(json.dumps(profile), AGENT))
+            self.assertEqual(result, {"outbounds": [{"type": "block", "tag": "block"}], "endpoints": []})
+
+    def test_unsupported_app_is_unchanged(self):
+        raw = json.dumps({"outbounds": [self.candidate("de.gamelife.shop")], "endpoints": [{"type": "wireguard"}]})
+        self.assertEqual(automatic_profile(raw, "sing-box/1.13"), raw)
 
 
 class InstallerTests(unittest.TestCase):

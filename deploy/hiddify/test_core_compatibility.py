@@ -10,11 +10,12 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 from auto_profile import AUTO_ALIAS_TAG, AUTO_TAG, automatic_profile
-from test_auto_profile import AGENT, fixture
+from test_auto_profile import AGENT, COUNTRY_FIXTURE, fixture
 
 
 def receive(sock, length):
@@ -183,7 +184,8 @@ class RealCoreCompatibilityTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="hiddify-auto-test-") as folder:
                 root = Path(folder)
                 profile = root / "profile.json"
-                profile.write_text(automatic_profile(json.dumps(fixture()), AGENT), encoding="utf-8")
+                with patch.dict("auto_profile.COUNTRIES", COUNTRY_FIXTURE, clear=True):
+                    profile.write_text(automatic_profile(json.dumps(fixture()), AGENT), encoding="utf-8")
                 parsed = root / "parsed.json"
                 subprocess.run([core, "parse", str(profile), "-o", str(parsed)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
