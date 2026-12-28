@@ -1,4 +1,5 @@
 """External VPN probes. Never print credentials, URLs, client output or responses."""
+import copy
 import ipaddress
 import json
 import os
@@ -16,8 +17,9 @@ NODES = {
     "pl": ("pl.gamelife.shop", "191.217.211.240"),
     "nl": ("nl.gamelife.shop", "88.214.54.105"),
     "kz": ("kz.gamelife.shop", "5.180.27.111"),
+    "us": ("us.gamelife.shop", "31.77.41.151"),
 }
-SUBSCRIPTION_HOSTS = {"gamelife.shop", "de.gamelife.shop", "pl.gamelife.shop", "nl1.gamelife.shop", "nl.gamelife.shop", "kz.gamelife.shop"}
+SUBSCRIPTION_HOSTS = {"gamelife.shop", "de.gamelife.shop", "pl.gamelife.shop", "nl1.gamelife.shop", "nl.gamelife.shop", "kz.gamelife.shop", "us.gamelife.shop"}
 IP_CHECK_URLS = ("https://api.ipify.org/", "https://icanhazip.com/")
 
 
@@ -43,6 +45,24 @@ def valid_outbound(out, hostname):
             and all(host == hostname for host in hosts))
 
 
+def equivalent_ws_paths(outbounds):
+    """Accept a bounded set that differs only by the WebSocket path."""
+    if not 2 <= len(outbounds) <= 8:
+        return False
+    normalized = []
+    for outbound in outbounds:
+        candidate = copy.deepcopy(outbound)
+        candidate.pop("tag", None)
+        try:
+            path = candidate["streamSettings"]["wsSettings"].pop("path")
+        except (KeyError, TypeError, AttributeError):
+            return False
+        if not isinstance(path, str) or not path.startswith("/") or len(path) > 2048:
+            return False
+        normalized.append(candidate)
+    return all(item == normalized[0] for item in normalized[1:])
+
+
 def subscription_profiles(data):
     """Extract unique current node profiles without exposing subscription data."""
     configs = data if isinstance(data, list) else [data]
@@ -64,7 +84,14 @@ def subscription_profiles(data):
                             candidates[name].append((comparable, outbound))
                 except (AttributeError, TypeError):
                     continue
-    return {name: items[0][1] for name, items in candidates.items() if len(items) == 1}
+    result = {}
+    for name, items in candidates.items():
+        outbounds = [item[1] for item in items]
+        if len(outbounds) == 1:
+            result[name] = outbounds[0]
+        elif name == "us" and equivalent_ws_paths(outbounds):
+            result[name] = outbounds
+    return result
 
 
 def fallback_profiles(raw):
@@ -192,7 +219,9 @@ def main():
         if profile is None:
             statuses[name] = "configuration_error"
         else:
-            result = retry(lambda: probe_one(os.environ.get("XRAY_BIN", "xray"), profile, expected))
+            choices = profile if isinstance(profile, list) else [profile]
+            result = any(retry(lambda candidate=candidate: probe_one(
+                os.environ.get("XRAY_BIN", "xray"), candidate, expected)) for candidate in choices)
             statuses[name] = "ok" if result else "failed"
         print(f"NODE_{name.upper()}={statuses[name].upper()} check_seconds={time.monotonic() - started:.1f}", flush=True)
         ok &= statuses[name] == "ok"

@@ -25,7 +25,17 @@ class MonitorTests(unittest.TestCase):
         duplicate = [dict(copy.deepcopy(item), tag="other") for item in expected.values()]
         result = monitor.subscription_profiles([{"outbounds": list(expected.values())}, {"outbounds": duplicate}])
         self.assertEqual(result, expected)
-        self.assertEqual(set(result), {"de", "pl", "nl", "kz"})
+        self.assertEqual(set(result), {"de", "pl", "nl", "kz", "us"})
+
+    def test_us_websocket_paths_are_both_available_but_other_differences_are_rejected(self):
+        expected = profiles()
+        other = copy.deepcopy(expected["us"])
+        other["streamSettings"]["wsSettings"]["path"] = "/alternative"
+        result = monitor.subscription_profiles({"outbounds": list(expected.values()) + [other]})
+        self.assertEqual(result["us"], [expected["us"], other])
+        other["settings"]["vnext"][0]["users"][0]["id"] = "other-user"
+        result = monitor.subscription_profiles({"outbounds": list(expected.values()) + [other]})
+        self.assertNotIn("us", result)
 
     def test_conflicting_or_unsafe_profiles_are_not_selected(self):
         good = profiles()
@@ -45,6 +55,7 @@ class MonitorTests(unittest.TestCase):
     def test_old_fallback_does_not_silently_mark_new_nodes_healthy(self):
         data = profiles()
         del data["kz"]
+        del data["us"]
         data["nl"]["settings"]["vnext"][0]["address"] = "nl1.gamelife.shop"
         self.assertEqual(set(monitor.fallback_profiles(json.dumps(data))), {"de", "pl"})
         self.assertEqual(monitor.fallback_profiles("not-json"), {})
@@ -98,9 +109,9 @@ class MonitorTests(unittest.TestCase):
                                          "MONITOR_RESULT_FILE": str(result)}, clear=True):
                 self.assertEqual(monitor.main(), 0)
             self.assertEqual(json.loads(result.read_text()), dict.fromkeys((*monitor.NODES, "subscription"), "ok"))
-        self.assertEqual(probe.call_count, 4)
+        self.assertEqual(probe.call_count, 5)
 
-    @patch("vpn_monitor.retry", side_effect=[True, False, True, True])
+    @patch("vpn_monitor.retry", side_effect=[True, False, True, True, True])
     @patch("vpn_monitor.fetch_subscription_profiles", side_effect=lambda _: profiles())
     def test_failed_node_does_not_hide_other_nodes_or_subscription(self, fetch, probe):
         with tempfile.TemporaryDirectory() as directory:
@@ -109,8 +120,8 @@ class MonitorTests(unittest.TestCase):
                                          "MONITOR_RESULT_FILE": str(result)}, clear=True):
                 self.assertEqual(monitor.main(), 1)
             states = json.loads(result.read_text())
-        self.assertEqual(states, {"de": "ok", "pl": "failed", "nl": "ok", "kz": "ok", "subscription": "ok"})
-        self.assertEqual(probe.call_count, 4)
+        self.assertEqual(states, {"de": "ok", "pl": "failed", "nl": "ok", "kz": "ok", "us": "ok", "subscription": "ok"})
+        self.assertEqual(probe.call_count, 5)
 
     @patch("vpn_monitor.retry", return_value=True)
     @patch("vpn_monitor.fetch_subscription_profiles", side_effect=lambda _: {k: v for k, v in profiles().items() if k != "kz"})
@@ -123,7 +134,7 @@ class MonitorTests(unittest.TestCase):
             states = json.loads(result.read_text())
         self.assertEqual(states["kz"], "configuration_error")
         self.assertEqual(states["subscription"], "failed")
-        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(probe.call_count, 4)
 
     @patch("vpn_monitor.time.sleep")
     @patch("vpn_monitor.retry", return_value=True)
@@ -131,6 +142,7 @@ class MonitorTests(unittest.TestCase):
     def test_failed_subscription_still_checks_safe_fallbacks_without_leaking(self, fetch, probe, _):
         fallback = profiles()
         del fallback["kz"]
+        del fallback["us"]
         fallback["nl"]["settings"]["vnext"][0]["address"] = "nl1.gamelife.shop"
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "result.json"
@@ -141,10 +153,26 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(monitor.main(), 1)
             states = json.loads(result.read_text())
         self.assertEqual(states, {"de": "ok", "pl": "ok", "nl": "configuration_error",
-                                  "kz": "configuration_error", "subscription": "failed"})
+                                  "kz": "configuration_error", "us": "configuration_error", "subscription": "failed"})
         self.assertEqual(probe.call_count, 2)
         self.assertNotIn("private-error", output.getvalue())
         self.assertNotIn("test-only", output.getvalue())
+
+    @patch("vpn_monitor.retry", side_effect=lambda func: func())
+    @patch("vpn_monitor.probe_one", side_effect=[True, True, True, True, False, True])
+    def test_us_tries_second_valid_path_if_first_fails(self, probe, retry):
+        current = profiles()
+        alternate = copy.deepcopy(current["us"])
+        alternate["streamSettings"]["wsSettings"]["path"] = "/alternative"
+        current["us"] = [current["us"], alternate]
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "result.json"
+            with patch("vpn_monitor.fetch_subscription_profiles", return_value=current), patch.dict(
+                    os.environ, {"MONITOR_SUBSCRIPTION_URL": "https://gamelife.shop/test/xray/",
+                                 "MONITOR_RESULT_FILE": str(result)}, clear=True):
+                self.assertEqual(monitor.main(), 0)
+            self.assertEqual(json.loads(result.read_text())["us"], "ok")
+        self.assertEqual(probe.call_count, 6)
 
 
 if __name__ == "__main__":

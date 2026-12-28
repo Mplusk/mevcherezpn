@@ -40,10 +40,23 @@ def read_profiles(path=CREDENTIALS):
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             fd = -1
             credentials = json.load(stream)
-        return vpn_monitor.validate_profiles(credentials["MONITOR_PROFILE_JSON"])
+        return resolve_profiles(credentials)
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def resolve_profiles(credentials):
+    """Prefer the current subscription, retaining validated fallback entries."""
+    profiles = vpn_monitor.fallback_profiles(credentials.get("MONITOR_PROFILE_JSON", ""))
+    try:
+        current = vpn_monitor.fetch_subscription_profiles(credentials["MONITOR_SUBSCRIPTION_URL"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        current = {}
+    profiles.update(current)
+    if set(profiles) != set(vpn_monitor.NODES):
+        raise ValueError("incomplete monitoring profiles")
+    return profiles
 
 
 def clean_environment():
@@ -140,7 +153,16 @@ def run(profiles, xray=XRAY):
     # Direct tests are from this monitoring machine, not from each exit VPS.
     direct = {"blocked_site": "reachable" if reachable(curl(BLOCKED_SITE)) else "unreachable",
               "ru_site": "reachable" if reachable(curl(RU_SITE)) else "unreachable"}
-    nodes = {name: probe(profiles[name], expected, xray=xray)
+    def probe_choices(profile, expected):
+        choices = profile if isinstance(profile, list) else [profile]
+        if not choices:
+            raise ValueError("empty monitoring profiles")
+        for candidate in choices:
+            result = probe(candidate, expected, xray=xray)
+            if result["exit"] == "ok":
+                return result
+        return result
+    nodes = {name: probe_choices(profiles[name], expected)
              for name, (_, expected) in vpn_monitor.NODES.items()}
     return {"direct_from_monitor": direct, "nodes": nodes}
 

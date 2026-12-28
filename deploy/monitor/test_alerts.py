@@ -59,6 +59,22 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(send.call_count, 1)
 
     @patch("alerts.send_email")
+    def test_existing_four_countries_migrate_without_false_alert(self, send):
+        self.state.parent.mkdir()
+        self.state.write_text(json.dumps({key: "ok" for key in alerts.LEGACY_FOUR}), encoding="utf-8")
+        self.assertEqual(self.run_alert(), 0)
+        send.assert_not_called()
+        self.assertEqual(alerts.read_state(self.state), self.ok)
+
+    @patch("alerts.send_email")
+    def test_new_us_failure_alerts_from_previous_state(self, send):
+        self.state.parent.mkdir()
+        self.state.write_text(json.dumps({key: "ok" for key in alerts.LEGACY_FOUR}), encoding="utf-8")
+        self.result.write_text(json.dumps({**self.ok, "us": "failed"}), encoding="utf-8")
+        self.assertEqual(self.run_alert(), 0)
+        self.assertEqual(send.call_count, 1)
+
+    @patch("alerts.send_email")
     def test_recovery_from_old_failed_state_is_reported(self, send):
         self.state.parent.mkdir()
         previous = {key: "ok" for key in alerts.LEGACY_KEYS}
