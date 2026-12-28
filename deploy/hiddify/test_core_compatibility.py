@@ -14,7 +14,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
-from auto_profile import AUTO_ALIAS_TAG, AUTO_TAG, automatic_profile
+from auto_profile import automatic_profile
 from test_auto_profile import AGENT, COUNTRY_FIXTURE, fixture
 
 
@@ -196,19 +196,18 @@ class RealCoreCompatibilityTests(unittest.TestCase):
                                timeout=40, check=True, cwd=folder, env=core_environment(core))
                 generated = json.loads(built.read_text(encoding="utf-8-sig"))
                 by_tag = {out.get("tag"): out for out in generated.get("outbounds", [])}
-                self.assertEqual(set(by_tag["select"]["outbounds"]),
-                                 {"balance", "lowest", AUTO_TAG, AUTO_ALIAS_TAG, "NL", "DE", "PL"})
-                self.assertEqual(by_tag[AUTO_ALIAS_TAG]["outbounds"], [AUTO_TAG])
-                self.assertEqual(by_tag[AUTO_TAG]["strategy"], "lowest-delay")
-                members = by_tag[AUTO_TAG]["outbounds"]
-                self.assertEqual(len(members), 3)
+                self.assertCountEqual(by_tag["select"]["outbounds"], ["balance", "lowest", "NL", "DE", "PL"])
+                self.assertEqual(by_tag["lowest"]["strategy"], "lowest-delay")
+                members = by_tag["lowest"]["outbounds"]
+                self.assertCountEqual(members, ["NL", "DE", "PL"])
+                self.assertCountEqual(by_tag["balance"]["outbounds"], members)
                 self.assertTrue(all("§hide§" not in tag and by_tag[tag]["type"] == "vless" for tag in members))
                 self.assertNotIn("direct", members)
 
                 # The app supplies this default; the standalone builder omits it.
                 by_tag["balance"]["strategy"] = "round-robin"
                 proxy_port, api_port = free_ports(2)
-                test_outs = [by_tag[tag] for tag in ("select", "balance", "lowest", AUTO_TAG, AUTO_ALIAS_TAG)]
+                test_outs = [by_tag[tag] for tag in ("select", "balance", "lowest")]
                 for tag, node in zip(members, nodes):
                     test_outs.append({"type": "socks", "tag": tag, "version": "5",
                                       "server": "127.0.0.1", "server_port": node.server_address[1]})
@@ -256,19 +255,19 @@ class RealCoreCompatibilityTests(unittest.TestCase):
                         self.assertEqual(wait_for(lambda: via_local_socks(proxy_port, trap.server_address[1])),
                                          expected, "manual selection used the wrong node")
                     request = Request(f"http://127.0.0.1:{api_port}/proxies/select",
-                                      data=json.dumps({"name": AUTO_TAG}).encode(), method="PUT",
+                                      data=json.dumps({"name": "lowest"}).encode(), method="PUT",
                                       headers={"Content-Type": "application/json"})
                     with opener.open(request, timeout=5):
                         pass
-                    self.assertTrue(wait_for(lambda: group("select") == AUTO_TAG))
-                    selected = wait_for(lambda: group(AUTO_TAG) if group(AUTO_TAG) in members else None)
+                    self.assertTrue(wait_for(lambda: group("select") == "lowest"))
+                    selected = wait_for(lambda: group("lowest") if group("lowest") in members else None)
                     self.assertIn(selected, members)
                     before = wait_for(lambda: via_local_socks(proxy_port, trap.server_address[1]))
                     self.assertIn(before, (b'{"node": "A", "ip": "192.0.2.1"}',
                                            b'{"node": "B", "ip": "192.0.2.1"}',
                                            b'{"node": "C", "ip": "192.0.2.1"}'))
                     nodes[members.index(selected)].failed = True
-                    self.assertTrue(wait_for(lambda: group(AUTO_TAG) in set(members) - {selected}),
+                    self.assertTrue(wait_for(lambda: group("lowest") in set(members) - {selected}),
                                     "the automatic group did not fail over")
                     self.assertTrue(wait_for(lambda: via_local_socks(proxy_port, trap.server_address[1])),
                                     "the backup node did not carry traffic")
