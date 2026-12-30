@@ -32,6 +32,10 @@ COUNTRIES = {
     "us.gamelife.shop": "🇺🇸 США",
 }
 
+RELAY_COUNTRIES = frozenset({"kz.gamelife.shop", "us.gamelife.shop"})
+RELAY_HOST = "de.gamelife.shop"
+RELAY_TAG = "GameLife transit §hide§"
+
 
 def curated_profile(profile):
     """Build a new client shell without bootstrapping unused endpoints."""
@@ -52,7 +56,10 @@ def curated_profile(profile):
         tag = outbound.get("tag")
         if not isinstance(tag, str) or not tag or "§hide§" in tag or (eligible is not None and tag not in eligible):
             continue
-        if outbound.get("server_port") != 443 or outbound.get("detour") or outbound.get("encryption") not in (None, "none"):
+        detour = outbound.get("detour")
+        known_detour = (host in RELAY_COUNTRIES and detour == RELAY_TAG
+                        and tag == COUNTRIES[host])
+        if outbound.get("server_port") != 443 or (detour and not known_detour) or outbound.get("encryption") not in (None, "none"):
             continue
         tls, ws = outbound.get("tls"), outbound.get("transport")
         if not isinstance(tls, dict) or not isinstance(ws, dict):
@@ -83,6 +90,7 @@ def curated_profile(profile):
         if len(outbounds) == 1 and outbounds[0].get("type") == "block" and not profile.get("endpoints"):
             return profile
         return None
+    relay = RELAY_HOST in selected and any(host in selected for host in RELAY_COUNTRIES)
     proxies = []
     for host, label in COUNTRIES.items():
         if host in selected:
@@ -90,7 +98,18 @@ def curated_profile(profile):
             item["tag"] = label
             # Older Hiddify releases reject even the explicit no-encryption value.
             item.pop("encryption", None)
+            # A previously generated transit reference must not survive without
+            # the German node it depends on.
+            item.pop("detour", None)
+            if relay and host in RELAY_COUNTRIES:
+                item["detour"] = RELAY_TAG
             proxies.append(item)
+    if relay:
+        transit = copy.deepcopy(selected[RELAY_HOST])
+        transit["tag"] = RELAY_TAG
+        transit.pop("encryption", None)
+        transit.pop("detour", None)
+        proxies.append(transit)
     passthrough = [{"type": kind, "tag": tag} for kind, tag in _PASSTHROUGH
                    if any(o.get("type") == kind and o.get("tag") == tag for o in outbounds)]
     result = {"outbounds": [*proxies, *passthrough]}
