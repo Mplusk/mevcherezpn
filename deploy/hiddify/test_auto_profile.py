@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from auto_profile import COUNTRIES, automatic_profile, supported_client
+from auto_profile import COUNTRIES, RELAY_TAG, automatic_profile, supported_client
 from install_auto_profile import HEADERS_NEW, HEADERS_OLD, NEW, OLD, transform_source
 
 
@@ -113,13 +113,31 @@ class CountryDeduplicationTests(unittest.TestCase):
                    "endpoints": [{"type": "wireguard", "tag": "bad", "server": "31.77.41.151.sslip.io"}]}
         for agent in ("HiddifyNext/4.1.1 (macos)", "HiddifyNext/5.9.15 (android)"):
             result = json.loads(automatic_profile(json.dumps(profile), agent))
-            chosen = [o for o in result["outbounds"] if o["type"] == "vless"]
+            chosen = [o for o in result["outbounds"] if o["type"] == "vless" and o["tag"] != RELAY_TAG]
             self.assertEqual(len(chosen), 5)
             self.assertEqual([o["tag"] for o in chosen], list(COUNTRIES.values()))
             self.assertEqual(result["endpoints"], [])
-            self.assertEqual([o["type"] for o in result["outbounds"]], ["vless"] * 5 + ["direct"])
+            self.assertEqual([o["type"] for o in result["outbounds"]], ["vless"] * 6 + ["direct"])
+            by_host = {o["server"]: o for o in chosen}
+            for host in ("kz.gamelife.shop", "us.gamelife.shop"):
+                self.assertEqual(by_host[host]["detour"], RELAY_TAG)
+            transit = [o for o in result["outbounds"] if o["tag"] == RELAY_TAG]
+            self.assertEqual(len(transit), 1)
+            self.assertEqual(transit[0]["server"], "de.gamelife.shop")
+            self.assertNotIn("detour", transit[0])
+            self.assertEqual(json.loads(automatic_profile(json.dumps(result), agent)), result)
             self.assertTrue(all("encryption" not in o for o in chosen))
             self.assertNotIn("sslip.io", json.dumps(result))
+
+    def test_missing_germany_removes_unusable_transit_reference(self):
+        de = self.candidate("de.gamelife.shop")
+        kz = self.candidate("kz.gamelife.shop")
+        output = json.loads(automatic_profile(json.dumps({"outbounds": [de, kz]}), AGENT))
+        kz = next(o for o in output["outbounds"] if o["server"] == "kz.gamelife.shop")
+        self.assertEqual(kz["detour"], RELAY_TAG)
+        alone = json.loads(automatic_profile(json.dumps({"outbounds": [kz]}), AGENT))
+        self.assertEqual(len(alone["outbounds"]), 1)
+        self.assertNotIn("detour", alone["outbounds"][0])
 
     def test_rejects_insecure_untrusted_or_bad_transport_candidates(self):
         valid = self.candidate("de.gamelife.shop")
